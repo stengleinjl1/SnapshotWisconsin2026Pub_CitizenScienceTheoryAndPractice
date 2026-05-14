@@ -3,6 +3,8 @@ Data and reproducible code to accompany Stenglein et al. "Community scientists g
 
 Supplemental File 1 contains background information and citiations that put the code and data included here into context.  
 
-# Appendix A. Spatial and Temporal Trends from Snapshot Data: An Example for Black Bears
+## Appendix A. Spatial and Temporal Trends from Snapshot Data: An Example for Black Bears
+File AppendixA.Rmd is an Rmarkdown that can be knit as an HTML and uses data files 'BearSpatialData.Rds' and 'BearTemporalData.csv'.
 
-# Appendix B. Assessing Power of Temporal Trends Product to Detect Population Change
+## Appendix B. Assessing Power of Temporal Trends Product to Detect Population Change
+File AppendixB.Rmd is an Rmarkdown that can be knit as an HTML and uses data file 'BearSpatialData.Rds'.
