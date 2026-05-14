@@ -1,0 +1,312 @@
+---
+title: "Appendix B"
+date: "2026-05-14"
+output:
+  html_document: default
+  word_document: default
+---
+
+## Load packages and data
+
+```{r message=FALSE,warning=FALSE}
+
+library(sf)
+library(tidyverse)
+library(data.table)
+library(RColorBrewer)
+
+bear.spat <- readRDS("BearSpatialData.Rds")
+
+#separate multi-polygon into individual polygons (main land and islands)
+unitA <- bear.spat %>%
+  st_make_valid() %>%
+  filter(unit == "A") %>%
+  st_cast(., "POLYGON")
+
+#filter to biggest polygon for simplicity
+unitA <- unitA  %>%
+  mutate(area = st_area(.)) %>%
+  arrange(desc(area)) %>%
+  slice(1)
+
+# set parameters
+landscape <- unitA
+HRsize <- 4828 # the number of meters in 3 miles
+N1occprop <- 0.5
+nYrs <- 4 
+nSims <- 1000
+
+# vary lambda
+lambda.increase1 <- ((1.25)^(1/4)) #increase 25% over 5 years
+lambda.increase2 <- ((1.25)^(1/9)) #increase 25% over 10 years
+lambda.decrease1 <- ((0.75)^(1/4)) #decrease 25% over 5 years
+lambda.decrease2 <- ((0.75)^(1/9)) #decrease 25% over 10 years
+
+# vary ncams
+nCams <- c(25, 50, 100, 150, 200, 250)
+
+```
+
+## Functions to run power analysis
+
+`sim.prop.sites` function:
+
+- grids out the landscape (Bear Unit A) by the desired cell size (HRsize)
+- sets the starting number of grid cells occupied (N1occprop), the number of years the simulation should run (nYrs), the population growth rate (lambda), and the number of times you want to simulate the scenario (nSims)
+- returns a data frame of the simulation results including the proportion of cells occupied each year (propsites2)
+
+`get_summary_sims` function summarizes information from each scenario into: 
+
+- mean change in proportion of grid cells occupied with CI 
+- mean relative change in proportion of grid cells occupied with CI
+
+
+```{r}
+
+sim.prop.sites <- function(landscape, HRsize, N1occprop, nYrs, lambda, ncams, nSims) {
+  
+  ## grid out unit A
+  Grid <- st_make_grid(landscape, cellsize = c(HRsize,HRsize), what="centers")
+  # crop to unit A
+  Grid2 <- st_intersection(Grid, landscape)
+  # bind grid cells within landscape together in data frame
+  Grid3 <- as.data.frame(do.call(rbind, Grid2)) %>% 
+    rename("X"="V1", "Y"="V2") 
+  CRS <- st_crs(landscape)
+  Grid4 <- st_buffer(st_as_sf(Grid3, coords=c("X", "Y"), crs=CRS), 
+                     dist=HRsize/2, 
+                     endCapStyle = "SQUARE")
+  
+  ## occupy grid cells
+  # randomly sample to get starting occupied grid cells
+  occgrids <- sample(x = nrow(Grid4), 
+                     size = ceiling(nrow(Grid4)*N1occprop), 
+                     replace = FALSE) 
+  Grid4$Yr1Occ <- ifelse(row_number(Grid4) %in% occgrids, 1, 0)
+  
+  ## run simulation 'nSims' times for number of years 'nYrs' each time
+  for (n in 1:nSims){
+    Grid5 <- st_drop_geometry(Grid4)
+    
+    for (y in 1:nYrs){
+      occCells <- which(Grid5[,y] == 1)
+      yr.increase <- lambda-1
+      nooccCells <- which(Grid5[,y] == 0)
+      if (lambda > 1){
+        if (length(occCells) == nrow(Grid5)) {
+          # place upper limit on occupancy
+          Grid5 <- cbind(Grid5, rep(1, nrow(Grid5))) 
+        } else {
+        occCellsAdd <- sample(nooccCells, 
+                              size=ceiling(length(occCells)*yr.increase), 
+                              replace = FALSE)
+        Grid5 <- cbind(Grid5, 
+                       # add new cells occupied to a new column
+                       ifelse(1:nrow(Grid5) %in% occCellsAdd, 1, Grid5[,paste0("Yr", y, "Occ")]))
+        }
+      }
+      else {
+      occCellsNew <- sample(occCells, 
+                            size=ceiling(length(occCells)*lambda), 
+                            replace = FALSE)
+      Grid5 <- cbind(Grid5, 
+                     ifelse(1:nrow(Grid5) %in% occCellsNew, 1, 0))
+      }
+      # rename the new column
+      colnames(Grid5)[y+1] <- paste0("Yr", y+1, "Occ")
+    }
+    
+    # check after all 5 years and for all grids
+    sites.occYr <- colSums(Grid5)
+    if (n == 1){
+      cat("check increase/decline in population over time period:")
+      print(unname(sites.occYr[y+1]/sites.occYr[1]))
+    }
+    
+    # new columns for all 5 years added to sf object
+    Grid6 <- cbind(Grid4, Grid5[,-1, drop=FALSE])
+    
+    # vary number of cameras
+    sampledgrids <- sample(x = nrow(Grid4), 
+                           size = ncams, 
+                           replace = FALSE)
+    Grid6$sampled <- ifelse(1:nrow(Grid5) %in% sampledgrids, 1, 0)
+    sampled <- Grid6 %>% 
+      filter(sampled == 1)
+    
+    propsites <- sampled %>% 
+      st_drop_geometry() %>% 
+      summarise(across(matches("Yr"), ~sum(. > 0)/length(.))) 
+    propsites$nSim <- n
+    
+    if (n == 1) {
+      propsites2 <- propsites
+    } else {
+      propsites2 <- rbind(propsites2, propsites)
+    }
+  }
+  return(propsites2)
+}
+
+# new function to summarize simulations
+get_summary_sims <- function (list, name, lambda) {
+  names(list) <- name
+  changeover5 <- (1+lambda)^5
+  list2 <- lapply(list, function (x) x %>% 
+             mutate("obschange"= (x$Yr5Occ-x$Yr1Occ),
+                    "relobschange"=(x$Yr5Occ-x$Yr1Occ)/x$Yr1Occ,
+                    "sqerr"=(relobschange-(lambda^4-1))^2))
+  list3 <- lapply(list2, function(x) x %>% 
+             summarise("mean"=mean(x$obschange), 
+                       propLow=quantile(x$obschange, 0.025, names=FALSE), 
+                       propHigh=quantile(x$obschange, 0.975, names=FALSE),
+                       "rel.mean"=mean(x$relobschange), 
+                       rel.propLow=quantile(x$relobschange, 0.025, names=FALSE),
+                       rel.propHigh=quantile(x$relobschange, 0.975, names=FALSE),
+                       MSE=mean(sqerr)))
+  
+  sims <- rbindlist(list3, idcol = "nCams")
+  sims$nCams <- factor(sims$nCams, 
+                       levels=c("25", "50", "100", "150", "200", "250"))
+  return(sims)
+}
+
+```
+
+## Run simulations and summary
+
+```{r}
+
+simslist.increase1 <- lapply(nCams,
+                             function(x) sim.prop.sites(
+                               landscape = landscape,
+                               HRsize = HRsize,
+                               N1occprop = N1occprop,
+                               nYrs = nYrs,
+                               lambda = lambda.increase1,
+                               ncams = x,
+                               nSims = nSims))
+
+simslist.increase2 <- lapply(nCams, 
+                             function(x) sim.prop.sites(
+                                landscape = landscape, 
+                                HRsize = HRsize, 
+                                N1occprop = N1occprop, 
+                                nYrs = nYrs,
+                                lambda = lambda.increase2, 
+                                ncams = x, 
+                                nSims = nSims))
+
+simslist.decrease1 <- lapply(nCams, 
+                             function(x) sim.prop.sites(
+                                landscape = landscape, 
+                                HRsize = HRsize, 
+                                N1occprop = N1occprop, 
+                                nYrs = nYrs,
+                                lambda = lambda.decrease1, 
+                                ncams = x, 
+                                nSims = nSims))
+
+simslist.decrease2 <- lapply(nCams, 
+                             function(x) sim.prop.sites(
+                                landscape = landscape, 
+                                HRsize = HRsize, 
+                                N1occprop = N1occprop, 
+                                nYrs = nYrs,
+                                lambda = lambda.decrease2, 
+                                ncams = x, 
+                                nSims = nSims))
+
+
+summary_increase1 <- get_summary_sims(simslist.increase1, 
+                                      nCams, 
+                                      lambda.increase1) %>%
+  mutate("change"="increase 25% over 5 years")
+summary_increase2 <- get_summary_sims(simslist.increase2, 
+                                      nCams, 
+                                      lambda.increase2) %>% 
+  mutate("change"="increase 25% over 10 years")
+summary_decrease1 <- get_summary_sims(simslist.decrease1, 
+                                      nCams, 
+                                      lambda.decrease1) %>% 
+  mutate("change"="decrease 25% over 5 years")
+summary_decrease2 <- get_summary_sims(simslist.decrease2, 
+                                      nCams, 
+                                      lambda.decrease2) %>% 
+  mutate("change"="decrease 25% over 10 years")
+
+```
+
+## Graph results
+
+```{r}
+
+#bind all summaries in one data frame
+changes <- rbind(summary_increase1, 
+                 summary_increase2, 
+                 summary_decrease1,
+                 summary_decrease2) %>%
+  mutate(changefact=as.factor(change)) %>%
+  mutate(changefact=fct_rev(changefact)) %>%
+  arrange(nCams, changefact)
+
+changes$propCells <- round(as.numeric(as.character(changes$nCams))/1046, 2)
+changes$propCells <- as.factor(changes$propCells)
+#create x axis labels displaying number of cameras and proportion of zone sampled
+xaxislables <- unique(paste0(changes$nCams, "\n(", changes$propCells, ")"))
+
+palette <- RColorBrewer::brewer.pal(4, "Paired")
+snapshot.cams <- 178
+# this is to get the vertical line in the right place on the graph because the x axis is a factor
+snapshot.cams.factor <- 4 + (28/50)
+
+ggplot(changes, 
+       aes(x=nCams, 
+           y=mean, 
+           color=changefact, 
+           group=interaction(changefact, nCams))) + 
+  geom_pointrange(aes(ymin=propLow, ymax=propHigh), 
+                  size=1, 
+                  linewidth=1, 
+                  position = position_dodge(0.5)) + 
+  geom_hline(aes(yintercept=0), 
+             linewidth = 1) +
+  geom_vline(aes(xintercept = snapshot.cams.factor), 
+             linetype="dashed") +
+  scale_color_manual(values=palette, 
+                     name="Population Scenario") +
+  xlab("Number of Cameras \n(Proportion of Unit Monitored)") +
+  ylab("Relative change") +
+  theme_minimal(base_size = 20) +
+  theme(panel.grid.major.x = element_blank()) +
+  scale_x_discrete(labels = xaxislables) -> FigB1
+
+FigB1
+
+```
+
+```{r}
+
+ggplot(changes, 
+       aes(x=propCells, 
+           y=MSE, 
+           color=changefact, 
+           group=interaction(changefact, nCams))) + 
+  geom_point(size=2) +
+  geom_line(aes(color=changefact, 
+                group=changefact)) +
+  scale_color_manual(values=palette, 
+                     name="Population Scenario") +
+  theme_minimal(base_size = 20) +
+  theme(panel.grid.major.x = element_blank()) +
+  ylab("Mean square error") +
+  xlab("Number of Cameras \n(Proportion of Unit Monitored)") +
+  geom_vline(aes(color="SSWI nCams"), 
+             xintercept = 4.5, 
+             linetype="dashed") +
+  scale_x_discrete(labels = xaxislables) -> FigB2
+
+FigB2
+
+```
+

@@ -1,0 +1,137 @@
+---
+title: "Appendix A"
+date: "2026-05-14"
+output:
+  html_document: default
+  word_document: default
+---
+
+## Load packages and data
+
+```{r message=FALSE,warning=FALSE}
+
+# load packages
+library(tidyverse)
+library(shadowtext)
+library(sf)
+library(mgcv)
+
+# read in spatial and temporal data files
+bear.spat <- readRDS("BearSpatialData.Rds")
+bear.temp <- read_csv("BearTemporalData.csv") %>%
+  mutate(unit = as.factor(unit))
+
+```
+
+## Spatial trends
+
+```{r message=FALSE,warning=FALSE}
+
+ggplot(bear.spat) +
+    geom_sf(color = "black", mapping = aes(fill = BEAR_mean)) +
+    # Swapped geom_sf_text for geom_shadowtext
+    geom_shadowtext(data = bear.spat, 
+                    aes(label = unit, 
+                        color = unit,
+                        geometry = geoms), # specify geometry for sf data
+                    stat = "sf_coordinates",
+                    size = 9,
+                    bg.color = "white",      # color of the outline
+                    bg.r = 0.05,              # thickness of the outline
+                    show.legend = FALSE) + 
+    scale_color_viridis_d(option = "viridis", end = 0.85) +
+    scale_fill_distiller(palette = "Blues", 
+                         direction = 1, 
+                         na.value = "grey50",
+                         name = "Proportion of sites") +
+    theme(axis.title = element_blank(),
+          legend.position = "bottom") +
+    labs(title = "Annual Proportion of Sites with Detection",
+         subtitle = "January - December, 2019 - 2024")
+
+```
+
+## Temporal trends
+
+```{r message=FALSE,warning=FALSE}
+
+## prepare data for temporal model
+# make column for binomial response variable
+bear.temp$binomresponse <- with(bear.temp, 
+                                cbind(value, num.sites - value))
+
+# parameters for gam model
+nocc <- length(unique(bear.temp$occ))
+knots <- list(occ = c(0.5, nocc+0.5))
+nyears <- length(unique(bear.temp$season))
+
+## model and predictions
+# run gam model
+model <- mgcv::gam(binomresponse ~ unit * season + 
+                     s(occ, bs = "cc", k = nocc, by = unit) +
+                     ti(season, occ, bs = c("tp", "cc")),
+                   data = bear.temp,
+                   family = binomial,
+                   knots = knots)
+
+# create complete grid of data for prediction
+new.data <- expand.grid(season = unique(bear.temp$season), 
+                        unit = unique(bear.temp$unit), 
+                        occ = nocc/2)
+
+# create variable names to exclude occasion effects        
+occ.effects <- paste("s(occ)", 
+                     paste0("unit", unique(bear.temp$unit)), sep=":")
+
+# predict just year trend
+year.trend <- gratia::fitted_values(model, 
+                                    data = new.data, 
+                                    exclude = c(occ.effects, "ti(season,occ)")) %>%   
+              mutate(time = rep(seq(nocc/2, length.out = nyears, by = nocc),
+                                length(unique(bear.temp$unit))))
+
+# predict whole model to include intra-annual trend
+occ.trend <- gratia::fitted_values(model) %>%
+             mutate(time = rep(1:(nocc*nyears), 
+                               each = length(unique(bear.temp$unit))))
+
+## plot
+pd <- position_dodge(width = 1.75)
+ggplot() +
+      geom_line(data = occ.trend, 
+                aes(x = time, y = .fitted, color = unit), 
+                lwd = 0.7) +
+      geom_line(data = year.trend, 
+                aes(x = time, y = .fitted, color = unit), 
+                lwd = 2) +
+      geom_point(data = year.trend, 
+                 aes(x = time, y= .fitted, color = unit), 
+                 size = 4, 
+                 position = pd) +
+      geom_errorbar(data = year.trend, 
+                    aes(x = time, ymin = .lower_ci, ymax = .upper_ci, color = unit), 
+                    width = 0, 
+                    linewidth = 1,
+                    position = pd) +
+      labs(title = "Weekly Proportion of Snapshot Camera Sites with Bear Detections",
+           y = "Proportion of sites",
+           x = "Time",
+           subtitle = "May - September, 2019 - 2024") +
+      geom_vline(xintercept = seq(1,(nocc+1)*nyears, nocc)) +
+      scale_x_continuous(labels = seq(2019,2024,1), 
+                         breaks = seq(nocc/2, nocc*nyears,nocc)) +
+      scale_color_viridis_d(option = "viridis",end = 0.85,
+                        name = "Bear Management Unit",
+                        labels = unique(occ.trend$unit)) +
+      scale_shape_manual(values = c(15, 16, 17, 0, 1, 2),
+                        name = "Bear Management Unit",
+                        labels = unique(year.trend$unit)) +
+      theme_minimal() +
+      theme(legend.text = element_text(size=12),
+            legend.title = element_text(size=14),
+            axis.text = element_text(size=12),
+            axis.title = element_text(size=14),
+            legend.position = "bottom")
+
+```
+
